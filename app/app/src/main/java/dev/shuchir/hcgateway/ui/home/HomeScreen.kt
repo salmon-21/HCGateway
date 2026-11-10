@@ -195,7 +195,7 @@ fun HomeScreen(
                 // Auto-dismiss Done/Cancelled: wait for amplitude morph, then shrink, then reset
                 var progressDismissing by remember { mutableStateOf(false) }
                 LaunchedEffect(syncState) {
-                    suspend fun dismissProgress(timestamp: Long, consumeChanges: Boolean = false) {
+                    suspend fun dismissProgress(timestamp: Long) {
                         val age = System.currentTimeMillis() - timestamp
                         if (age > 2000) {
                             viewModel.resetSyncState()
@@ -206,7 +206,7 @@ fun HomeScreen(
                         kotlinx.coroutines.delay(400)
                         progressDismissing = false
                         viewModel.loadServerCounts()
-                        viewModel.loadPendingCounts(consumeChanges = consumeChanges)
+                        viewModel.loadPendingCounts()
                         viewModel.resetSyncState()
                     }
 
@@ -214,7 +214,7 @@ fun HomeScreen(
                         is SyncState.Done -> {
                             val done = syncState as SyncState.Done
                             lastFailedTypes = done.failedTypes.ifEmpty { emptyList() }
-                            dismissProgress(done.timestamp, consumeChanges = syncSource == 1)
+                            dismissProgress(done.timestamp)
                         }
                         is SyncState.Cancelled -> {
                             val cancelled = syncState as SyncState.Cancelled

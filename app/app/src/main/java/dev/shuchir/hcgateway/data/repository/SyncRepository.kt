@@ -130,7 +130,12 @@ class SyncRepository @Inject constructor(
                 val startTime = customStartDate.atStartOfDay(ZoneId.of("UTC")).toInstant()
                 val endTime = (customEndDate ?: LocalDate.now()).plusDays(1)
                     .atStartOfDay(ZoneId.of("UTC")).toInstant()
-                totalRecords = fullSync(startTime, endTime, typeResults, failedTypes, granted)
+                // A custom range says nothing about changes outside it, so the
+                // changes token is left alone: the next delta sync still picks up
+                // whatever was pending.
+                totalRecords = fullSync(
+                    startTime, endTime, typeResults, failedTypes, granted, refreshToken = false,
+                )
             } else if (settings.fullSyncMode) {
                 Timber.i("Full sync (${DEFAULT_LOOKBACK_DAYS}d lookback)")
                 val startTime = Instant.now().minus(java.time.Duration.ofDays(DEFAULT_LOOKBACK_DAYS))
@@ -183,9 +188,24 @@ class SyncRepository @Inject constructor(
         typeResults: MutableList<TypeSyncResult>,
         failedTypes: MutableList<String> = mutableListOf(),
         granted: Set<String>,
+        refreshToken: Boolean = true,
     ): Int {
         val completed = AtomicInteger(0)
         val totalRecordsAtomic = AtomicInteger(0)
+
+        // Take the token *before* reading: anything written while the read is in
+        // flight then shows up in the next delta sync instead of falling between
+        // the read and a token taken afterwards.
+        val newToken = if (refreshToken) {
+            try {
+                healthConnectRepository.getChangesToken(granted)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Timber.e(e, "Failed to get changes token")
+                null
+            }
+        } else null
 
         // Pipeline: for each type, read pages into a channel while a sender coroutine
         // uploads them in parallel. This overlaps HC API reads with API server uploads.
@@ -223,14 +243,22 @@ class SyncRepository @Inject constructor(
                         }
 
                         // Consumer: upload pages to API server
-                        for ((json, pageSize) in channel) {
-                            coroutineContext.ensureActive()
-                            apiService.syncRecords(type.name, SyncRequest(json)).orThrow()
-                            val synced = totalRecordsAtomic.addAndGet(pageSize)
-                            currentRecordCount = synced
-                            updateSyncState(SyncState.Syncing(
-                                type.name, completed.get(), RECORD_TYPES.size, synced,
-                            ))
+                        try {
+                            for ((json, pageSize) in channel) {
+                                coroutineContext.ensureActive()
+                                apiService.syncRecords(type.name, SyncRequest(json)).orThrow()
+                                val synced = totalRecordsAtomic.addAndGet(pageSize)
+                                currentRecordCount = synced
+                                updateSyncState(SyncState.Syncing(
+                                    type.name, completed.get(), RECORD_TYPES.size, synced,
+                                ))
+                            }
+                        } catch (e: Exception) {
+                            // A failed upload stops consuming, so the reader would block
+                            // forever on send() once the channel fills — and this async
+                            // (hence awaitAll) waits on its child. Stop it explicitly.
+                            reader.cancel()
+                            throw e
                         }
 
                         reader.join()
@@ -261,17 +289,14 @@ class SyncRepository @Inject constructor(
             }.awaitAll()
         }
 
-        // Only refresh the token when every supported type succeeded. If we
-        // refresh after a partial failure, the next delta sync will believe
+        // Only save the token when every supported type succeeded. If we
+        // save it after a partial failure, the next delta sync will believe
         // those records are already uploaded and skip them.
-        if (failedTypes.isEmpty()) {
-            try {
-                val token = healthConnectRepository.getChangesToken(granted)
-                preferencesRepository.updateChangesToken(token)
-                Timber.i("Changes token saved")
-            } catch (e: Exception) {
-                Timber.e(e, "Failed to save changes token")
-            }
+        if (newToken == null) {
+            // Custom range, or the token couldn't be obtained (logged above).
+        } else if (failedTypes.isEmpty()) {
+            preferencesRepository.updateChangesToken(newToken)
+            Timber.i("Changes token saved")
         } else {
             Timber.w("Skipping changes token update: ${failedTypes.size} types failed (${failedTypes.joinToString()})")
         }

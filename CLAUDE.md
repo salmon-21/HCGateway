@@ -26,7 +26,8 @@ See @README.md for the project overview. Dependencies live in `app/gradle/libs.v
 - **fullSync**: all record types in parallel via `async(Dispatchers.IO)`; each streams pages of 1000 records through a Channel.
 - **deltaSync**: uses a Changes API token to sync only records modified since last sync.
 - **Cancel**: a `@Volatile cancelled` flag stops async coroutines from overwriting the Cancelled state; reader/consumer loops call `ensureActive()`.
-- **Force Sync**: date-range picker; consumes the Changes API token on completion to clear New counts.
+- **Force Sync**: date-range picker; leaves the Changes API token untouched (a custom range says nothing about changes outside it), so New counts clear on the next regular sync. Only `SyncRepository` advances the token — the UI never does.
+- **Token timing**: a non-range fullSync takes the new token *before* reading, and saves it only if every type succeeded.
 - **WorkManager**: periodic sync with a 75% interval guard against duplicate runs on foreground resume. Minimum interval is 15 min (WorkManager constraint).
 
 ## Gotchas

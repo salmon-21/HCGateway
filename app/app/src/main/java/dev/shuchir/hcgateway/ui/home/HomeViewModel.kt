@@ -165,7 +165,9 @@ class HomeViewModel @Inject constructor(
     private val _pendingCounts = MutableStateFlow<Map<String, Int>>(emptyMap())
     val pendingCounts: StateFlow<Map<String, Int>> = _pendingCounts.asStateFlow()
 
-    fun loadPendingCounts(consumeChanges: Boolean = false) {
+    // Read-only: the changes token is advanced by SyncRepository alone, and only
+    // once every type uploaded. Advancing it from here dropped pending changes.
+    fun loadPendingCounts() {
         viewModelScope.launch {
             val settings = preferencesRepository.settings.first()
             if (settings.changesToken.isBlank()) {
@@ -178,14 +180,7 @@ class HomeViewModel @Inject constructor(
                     _pendingCounts.value = emptyMap()
                     return@launch
                 }
-                if (consumeChanges && result.nextToken.isNotBlank()) {
-                    // After sync completion, advance the token so these changes
-                    // don't appear as New. They were already uploaded by the sync.
-                    preferencesRepository.updateChangesToken(result.nextToken)
-                    _pendingCounts.value = emptyMap()
-                } else {
-                    _pendingCounts.value = result.upsertedRecords.mapValues { it.value.size }
-                }
+                _pendingCounts.value = result.upsertedRecords.mapValues { it.value.size }
             } catch (_: Exception) {
                 _pendingCounts.value = emptyMap()
             }

@@ -146,11 +146,20 @@
             android:foregroundServiceType="dataSync"
             tools:node="merge" />
 
-        <!-- Disable all App Startup initializers (WorkManager uses HiltWorkerFactory via Configuration.Provider) -->
+        <!-- Drop only WorkManager's initializer (it uses HiltWorkerFactory via
+             Configuration.Provider). The provider itself must stay: removing it also
+             removes ProcessLifecycleInitializer, leaving ProcessLifecycleOwner
+             (HomeViewModel's ON_RESUME re-checks) without any events. -->
         <provider
             android:name="androidx.startup.InitializationProvider"
             android:authorities="${applicationId}.androidx-startup"
-            tools:node="remove" />
+            android:exported="false"
+            tools:node="merge">
+            <meta-data
+                android:name="androidx.work.WorkManagerInitializer"
+                android:value="androidx.startup"
+                tools:node="remove" />
+        </provider>
 
         <!-- Sentry is opt-in: auto-init is off so the SDK starts only when the user
              enables error reporting (HCGatewayApp.initSentry). The DSN is injected from
