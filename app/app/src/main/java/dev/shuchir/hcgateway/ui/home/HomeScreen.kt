@@ -28,6 +28,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.health.connect.client.PermissionController
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import dev.shuchir.hcgateway.domain.model.ServerStatus
 import dev.shuchir.hcgateway.domain.model.SyncState
 import dev.shuchir.hcgateway.ui.components.FilledCard
@@ -66,14 +69,18 @@ fun HomeScreen(
         viewModel.checkPermissions()
     }
 
-    // Load pending counts when permissions are granted
-    LaunchedEffect(hasPermissions) {
+    // Load counts when permissions are granted, then refresh them every minute —
+    // only while the screen is visible, and in place (no spinner flash).
+    val lifecycleOwner = LocalLifecycleOwner.current
+    LaunchedEffect(hasPermissions, lifecycleOwner) {
         if (hasPermissions == true) {
             viewModel.loadPendingCounts()
             viewModel.loadServerCounts()
-            while (true) {
-                kotlinx.coroutines.delay(60_000)
-                viewModel.refreshTable()
+            lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                while (true) {
+                    kotlinx.coroutines.delay(60_000)
+                    viewModel.refreshTable(showLoading = false)
+                }
             }
         }
     }
@@ -267,6 +274,9 @@ fun HomeScreen(
                         val records = syncingState.recordsSynced
                         val currentType = syncingState.currentType
                         lastStatusText = when {
+                            // Delta sync: total unknown until the last page.
+                            syncingState.totalTypes == 0 ->
+                                if (records > 0) "$records records" else "Reading changes…"
                             records > 0 -> "$types · $records records"
                             currentType.isNotBlank() -> "$types · $currentType…"
                             else -> types

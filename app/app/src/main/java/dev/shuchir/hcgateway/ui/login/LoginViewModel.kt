@@ -80,8 +80,27 @@ class LoginViewModel @Inject constructor(
         _uiState.value = _uiState.value.copy(useHttps = value, error = null)
     }
 
+    // The address is stored bare (host[:port]) and DynamicBaseUrlInterceptor adds
+    // the scheme, so a pasted "https://host/" would become "https://https://host/".
+    // A typed scheme wins over the toggle, since it's the more explicit signal.
+    private fun normalizeServerAddress(raw: String, useHttps: Boolean): Pair<String, Boolean> {
+        var address = raw.trim()
+        var https = useHttps
+        when {
+            address.startsWith("https://", ignoreCase = true) -> {
+                address = address.substring("https://".length); https = true
+            }
+            address.startsWith("http://", ignoreCase = true) -> {
+                address = address.substring("http://".length); https = false
+            }
+        }
+        return address.trimEnd('/') to https
+    }
+
     fun login() {
-        val state = _uiState.value
+        val (serverAddress, useHttps) =
+            normalizeServerAddress(_uiState.value.serverAddress, _uiState.value.useHttps)
+        val state = _uiState.value.copy(serverAddress = serverAddress, useHttps = useHttps)
         if (state.serverAddress.isBlank() || state.username.isBlank() || state.password.isBlank()) {
             _uiState.value = state.copy(error = "All fields are required")
             return

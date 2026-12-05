@@ -47,17 +47,19 @@ class SyncWorker @AssistedInject constructor(
         }
 
         return try {
-            if (syncRepository.sync()) {
+            // Joins a sync the UI already started instead of running a second one.
+            // A user cancel (notification/UI) comes back as true: a finished run.
+            if (syncRepository.syncAndAwait()) {
                 Timber.i("Sync completed")
                 Result.success()
             } else {
-                // sync() swallowed a failure (logged it already) and reported it via
-                // syncState — ask WorkManager to retry with backoff.
+                // A transient failure (logged already, reported via syncState) —
+                // ask WorkManager to retry with backoff.
                 Result.retry()
             }
         } catch (e: CancellationException) {
-            // Normal control flow (user cancelled or WorkManager stopped the job) —
-            // rethrow so the cancellation propagates instead of being reported as a crash.
+            // WorkManager stopped this worker; syncAndAwait() has cancelled the sync.
+            // Rethrow so the cancellation propagates instead of being reported as a crash.
             Timber.i("Sync cancelled")
             throw e
         } catch (e: Exception) {

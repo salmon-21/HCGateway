@@ -1,5 +1,7 @@
 package dev.shuchir.hcgateway.ui.settings
 
+import android.content.ActivityNotFoundException
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.animation.AnimatedVisibility
@@ -38,6 +40,19 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
+
+// This fork, not upstream: the API/DB here isn't upstream-compatible, so upstream
+// is the wrong place to read the code or report a bug.
+private const val REPO_URL = "https://github.com/salmon-21/HCGateway"
+
+// A device with no browser (or Health Connect uninstalled) has no handler;
+// startActivity would throw ActivityNotFoundException and crash Settings.
+private fun Context.safeStartActivity(intent: Intent) {
+    try {
+        startActivity(intent)
+    } catch (_: ActivityNotFoundException) {
+    }
+}
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
@@ -227,7 +242,7 @@ fun SettingsScreen(
                         try { context.startActivity(intent) } catch (_: Exception) {
                             // Fallback: open Health Connect app
                             val fallback = context.packageManager.getLaunchIntentForPackage("com.google.android.apps.healthdata")
-                            fallback?.let { context.startActivity(it) }
+                            fallback?.let { context.safeStartActivity(it) }
                         }
                     }
                     .padding(horizontal = 16.dp, vertical = 16.dp),
@@ -248,8 +263,7 @@ fun SettingsScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clickable {
-                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/ShuchirJ/HCGateway"))
-                        context.startActivity(intent)
+                        context.safeStartActivity(Intent(Intent.ACTION_VIEW, Uri.parse(REPO_URL)))
                     }
                     .padding(horizontal = 16.dp, vertical = 16.dp),
                 horizontalArrangement = Arrangement.Start,
@@ -269,8 +283,7 @@ fun SettingsScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clickable {
-                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/ShuchirJ/HCGateway/issues"))
-                        context.startActivity(intent)
+                        context.safeStartActivity(Intent(Intent.ACTION_VIEW, Uri.parse("$REPO_URL/issues")))
                     }
                     .padding(horizontal = 16.dp, vertical = 16.dp),
                 horizontalArrangement = Arrangement.Start,

@@ -173,49 +173,77 @@ class HealthConnectRepository @Inject constructor(
         val tokenExpired: Boolean,
     )
 
-    suspend fun getChanges(token: String): ChangeResult {
-        val client = healthConnectClient ?: throw IllegalStateException("Health Connect not available")
+    /**
+     * Collects changes since [token], reading at most [maxPages] pages. Every page
+     * is one Health Connect API call against the app's rate quota, so a preview
+     * (pending counts) must cap it: with a weeks-old token, paging the whole backlog
+     * exhausts the quota. [ChangeResult.hasMore] is true when the cap cut it short.
+     */
+    suspend fun getChanges(token: String, maxPages: Int = Int.MAX_VALUE): ChangeResult {
         val upserted = mutableMapOf<String, MutableList<Record>>()
+        var lastToken = token
+        var pages = 0
+        var more = false
+        val expired = !getChangesPaged(token) { page, nextToken, hasMore ->
+            page.forEach { (type, records) -> upserted.getOrPut(type) { mutableListOf() }.addAll(records) }
+            lastToken = nextToken
+            more = hasMore
+            ++pages < maxPages
+        }
+        if (expired) return ChangeResult(emptyMap(), "", false, tokenExpired = true)
+        return ChangeResult(upserted, lastToken, more, tokenExpired = false)
+    }
 
+    /**
+     * Streams the Changes API one page at a time: [onPage] gets that page's upserts
+     * grouped by type, the token that resumes *after* it, and whether more pages
+     * follow; it returns false to stop early. Returns false if [token] has expired.
+     * Other errors (e.g. API quota exceeded) propagate — pages already handed to
+     * [onPage] stay handed over, so a caller that saves each page's token keeps its
+     * progress.
+     */
+    suspend fun getChangesPaged(
+        token: String,
+        onPage: suspend (upserts: Map<String, List<Record>>, nextToken: String, hasMore: Boolean) -> Boolean,
+    ): Boolean {
+        val client = healthConnectClient ?: throw IllegalStateException("Health Connect not available")
         var currentToken = token
         var hasMore = true
 
-        try {
-            while (hasMore) {
-                val response = client.getChanges(currentToken)
-                for (change in response.changes) {
-                    when (change) {
-                        is UpsertionChange -> {
-                            val record = change.record
-                            val typeName = recordClassName(record::class)
-                            upserted.getOrPut(typeName) { mutableListOf() }.add(record)
-                        }
-                        is DeletionChange -> {
-                            // DeletionChange doesn't carry type info — skip for now
-                        }
+        while (hasMore) {
+            val response = try {
+                client.getChanges(currentToken)
+            } catch (e: CancellationException) {
+                // Cancellation must not be misread as an expired token (its message could
+                // contain "token") — rethrow so the sync cancels cleanly.
+                throw e
+            } catch (e: Exception) {
+                if (e.message?.contains("token", ignoreCase = true) == true) return false
+                // Some records in Health Connect may have invalid data (e.g. startTime >= endTime).
+                // Stop here with what was delivered rather than failing the entire sync.
+                if (e is IllegalArgumentException) {
+                    Timber.w(e, "Skipping corrupt record in changes")
+                    return true
+                }
+                throw e
+            }
+            val upserted = mutableMapOf<String, MutableList<Record>>()
+            for (change in response.changes) {
+                when (change) {
+                    is UpsertionChange -> {
+                        val record = change.record
+                        upserted.getOrPut(recordClassName(record::class)) { mutableListOf() }.add(record)
+                    }
+                    is DeletionChange -> {
+                        // DeletionChange doesn't carry type info — skip for now
                     }
                 }
-                hasMore = response.hasMore
-                currentToken = response.nextChangesToken
             }
-        } catch (e: CancellationException) {
-            // Cancellation must not be misread as an expired token (its message could
-            // contain "token") — rethrow so the sync cancels cleanly.
-            throw e
-        } catch (e: Exception) {
-            if (e.message?.contains("token", ignoreCase = true) == true) {
-                return ChangeResult(emptyMap(), "", false, tokenExpired = true)
-            }
-            // Some records in Health Connect may have invalid data (e.g. startTime >= endTime).
-            // Return what we have so far rather than failing the entire sync.
-            if (e is IllegalArgumentException) {
-                Timber.w(e, "Skipping corrupt record in changes")
-                return ChangeResult(upserted, currentToken, false, tokenExpired = false)
-            }
-            throw e
+            hasMore = response.hasMore
+            currentToken = response.nextChangesToken
+            if (!onPage(upserted, currentToken, hasMore)) return true
         }
-
-        return ChangeResult(upserted, currentToken, false, tokenExpired = false)
+        return true
     }
 
     suspend fun insertRecords(records: List<Record>) {

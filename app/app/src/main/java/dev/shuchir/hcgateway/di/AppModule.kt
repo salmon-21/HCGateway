@@ -9,6 +9,7 @@ import dagger.Provides
 import dagger.hilt.InstallIn
 import dagger.hilt.android.qualifiers.ApplicationContext
 import dagger.hilt.components.SingletonComponent
+import dev.shuchir.hcgateway.BuildConfig
 import dev.shuchir.hcgateway.data.local.PreferencesRepository
 import dev.shuchir.hcgateway.data.remote.ApiService
 import dev.shuchir.hcgateway.data.remote.AuthInterceptor
@@ -47,9 +48,14 @@ object AppModule {
         .addInterceptor(dynamicBaseUrlInterceptor)
         .addInterceptor(authInterceptor)
         .addInterceptor(gzipRequestInterceptor)
-        .addInterceptor(HttpLoggingInterceptor().apply {
-            level = HttpLoggingInterceptor.Level.BASIC
-        })
+        .apply {
+            // Request lines land in logcat; keep them out of release builds.
+            if (BuildConfig.DEBUG) {
+                addInterceptor(HttpLoggingInterceptor().apply {
+                    level = HttpLoggingInterceptor.Level.BASIC
+                })
+            }
+        }
         // StaleConnectionEvictor empties this pool when the network changes; a
         // request that races the eviction is covered by OkHttp's retry, on by
         // default.

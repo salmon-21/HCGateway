@@ -7,11 +7,14 @@ import dagger.hilt.android.HiltAndroidApp
 import dev.shuchir.hcgateway.data.local.PreferencesRepository
 import dev.shuchir.hcgateway.data.remote.StaleConnectionEvictor
 import dev.shuchir.hcgateway.worker.SyncNotificationManager
+import android.content.Context
+import io.sentry.Sentry
 import io.sentry.android.core.SentryAndroid
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import timber.log.Timber
 import javax.inject.Inject
 
@@ -36,22 +39,41 @@ class HCGatewayApp : Application(), Configuration.Provider {
         startNotificationIfLoggedIn()
     }
 
+    // Read the preference off-main, apply on Main: setDefaultNightMode recreates
+    // started activities and AppCompatDelegate's bookkeeping isn't thread-safe.
     private fun initThemeMode() {
         CoroutineScope(Dispatchers.IO).launch {
             val mode = preferencesRepository.themeMode.first()
-            androidx.appcompat.app.AppCompatDelegate.setDefaultNightMode(
-                dev.shuchir.hcgateway.ui.theme.themeModeToNightMode(mode)
-            )
+            withContext(Dispatchers.Main) {
+                androidx.appcompat.app.AppCompatDelegate.setDefaultNightMode(
+                    dev.shuchir.hcgateway.ui.theme.themeModeToNightMode(mode)
+                )
+            }
         }
     }
 
-    // Sentry auto-init is disabled in the manifest; we init here only when the
-    // user opts in, so no telemetry (errors or sessions) leaves the device
-    // unless reporting is enabled. DSN and other defaults come from the manifest.
     private fun initSentry() {
         CoroutineScope(Dispatchers.IO).launch {
-            if (!preferencesRepository.settings.first().sentryEnabled) return@launch
-            SentryAndroid.init(this@HCGatewayApp)
+            setSentryEnabled(this@HCGatewayApp, preferencesRepository.settings.first().sentryEnabled)
+        }
+    }
+
+    companion object {
+        /**
+         * Sentry auto-init is disabled in the manifest; the SDK runs only while the
+         * user opts in, so no telemetry (errors or sessions) leaves the device
+         * unless reporting is enabled. Used at startup and by the Settings toggle,
+         * so flipping it takes effect immediately. DSN, environment and other
+         * defaults come from the manifest meta-data, which init() reads.
+         */
+        // Synchronized: the startup read (IO) can race an early toggle (Main).
+        @Synchronized
+        fun setSentryEnabled(context: Context, enabled: Boolean) {
+            if (enabled) {
+                if (!Sentry.isEnabled()) SentryAndroid.init(context.applicationContext)
+            } else if (Sentry.isEnabled()) {
+                Sentry.close()
+            }
         }
     }
 

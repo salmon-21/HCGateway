@@ -4,6 +4,7 @@ import dev.shuchir.hcgateway.data.local.SettingsCache
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Interceptor
 import okhttp3.Response
+import java.io.IOException
 import javax.inject.Inject
 
 class DynamicBaseUrlInterceptor @Inject constructor(
@@ -13,11 +14,15 @@ class DynamicBaseUrlInterceptor @Inject constructor(
     override fun intercept(chain: Interceptor.Chain): Response {
         val original = chain.request()
 
+        settingsCache.awaitLoaded()
         val apiBase = settingsCache.apiBase
-        if (apiBase.isBlank()) return chain.proceed(original)
+        // Not logged in / no server configured: fail here instead of silently
+        // sending the request (and its bearer token) to the placeholder host.
+        if (apiBase.isBlank()) throw IOException("No server address configured")
 
         val scheme = if (settingsCache.useHttps) "https" else "http"
-        val baseUrl = "$scheme://$apiBase".toHttpUrlOrNull() ?: return chain.proceed(original)
+        val baseUrl = "$scheme://$apiBase".toHttpUrlOrNull()
+            ?: throw IOException("Invalid server address: $apiBase")
 
         val newUrl = original.url.newBuilder()
             .scheme(baseUrl.scheme)

@@ -9,10 +9,8 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import dev.shuchir.hcgateway.data.local.PreferencesRepository
 import dev.shuchir.hcgateway.data.local.UserSettings
 import dev.shuchir.hcgateway.data.remote.ApiService
-import dev.shuchir.hcgateway.data.repository.AuthRepository
 import dev.shuchir.hcgateway.data.repository.HealthConnectRepository
 import dev.shuchir.hcgateway.data.repository.NetworkMonitor
-import dev.shuchir.hcgateway.data.repository.RefreshResult
 import dev.shuchir.hcgateway.data.repository.SyncRepository
 import dev.shuchir.hcgateway.data.repository.SystemSettings
 import dev.shuchir.hcgateway.domain.model.RECORD_TYPES
@@ -20,7 +18,6 @@ import dev.shuchir.hcgateway.domain.model.ServerStatus
 import dev.shuchir.hcgateway.domain.model.SyncState
 import dev.shuchir.hcgateway.domain.model.TypeSyncResult
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -38,7 +35,6 @@ class HomeViewModel @Inject constructor(
     private val syncRepository: SyncRepository,
     private val healthConnectRepository: HealthConnectRepository,
     private val apiService: ApiService,
-    private val authRepository: AuthRepository,
     private val networkMonitor: NetworkMonitor,
     private val systemSettings: SystemSettings,
 ) : ViewModel() {
@@ -72,6 +68,11 @@ class HomeViewModel @Inject constructor(
     private val _hasPermissions = MutableStateFlow<Boolean?>(null)
     val hasPermissions: StateFlow<Boolean?> = _hasPermissions.asStateFlow()
 
+    // Server record counts (null = not loaded yet). Declared before init:
+    // checkServerConnection(), launched from init, writes it.
+    private val _serverCounts = MutableStateFlow<Map<String, Int>?>(null)
+    val serverCounts: StateFlow<Map<String, Int>?> = _serverCounts.asStateFlow()
+
     private val _batteryOptimized = MutableStateFlow(false)
     val batteryOptimized: StateFlow<Boolean> = _batteryOptimized.asStateFlow()
 
@@ -81,7 +82,12 @@ class HomeViewModel @Inject constructor(
         viewModelScope.launch {
             syncRepository.syncState.collect { state ->
                 when (state) {
-                    is SyncState.Done -> _serverStatus.value = ServerStatus.Connected
+                    // A clean run proves the server and session are fine. Failed
+                    // types may mean it went down mid-sync, so probe instead of
+                    // claiming Connected.
+                    is SyncState.Done ->
+                        if (state.failedTypes.isEmpty()) _serverStatus.value = ServerStatus.Connected
+                        else checkServerConnection()
                     is SyncState.Error -> checkServerConnection()
                     else -> {}
                 }
@@ -112,7 +118,7 @@ class HomeViewModel @Inject constructor(
 
     fun checkServerConnection() {
         // Startup, ON_RESUME and a network change all fire this at once; without
-        // this guard each one re-probes /health and /refresh in parallel.
+        // this guard each one re-probes /health and /counts in parallel.
         if (connectionCheck?.isActive == true) return
         connectionCheck = viewModelScope.launch {
             _serverStatus.value = ServerStatus.Checking
@@ -135,19 +141,26 @@ class HomeViewModel @Inject constructor(
                 return@launch
             }
 
-            // The server is up; now find out whether our session still is.
-            val authenticated = try {
-                withTimeout(5000) {
-                    authRepository.refreshSession(settings.refreshToken) is RefreshResult.Refreshed
-                }
+            // The server is up; now find out whether our session still is, with a
+            // cheap authenticated GET. Not /refresh: every refresh mints a new access
+            // token and invalidates the old one, 403-ing a sync already in flight.
+            // AuthInterceptor refreshes by itself only if this actually gets a 403.
+            val response = try {
+                // Room for the interceptor's 403 → refresh → retry round trips.
+                withTimeout(10_000) { apiService.getCounts() }
             } catch (_: Exception) {
-                false
+                null
             }
-
-            _serverStatus.value =
-                if (authenticated) ServerStatus.Connected else ServerStatus.Unauthenticated
-            if (authenticated) {
-                loadServerCounts()
+            val counts = response?.body()
+            _serverStatus.value = when {
+                response == null -> ServerStatus.Unreachable
+                response.isSuccessful -> ServerStatus.Connected
+                response.code() == 403 -> ServerStatus.Unauthenticated
+                else -> ServerStatus.Unreachable
+            }
+            if (response?.isSuccessful == true) {
+                // Reuse the probe's body rather than fetching /counts again.
+                if (counts != null) _serverCounts.value = counts
                 loadPendingCounts()
             }
         }
@@ -162,12 +175,15 @@ class HomeViewModel @Inject constructor(
     fun getRequiredPermissions(): Set<String> = healthConnectRepository.permissions
 
     // Pending (new) record counts since last sync via Changes API
+    private val PENDING_MAX_PAGES = 5
     private val _pendingCounts = MutableStateFlow<Map<String, Int>>(emptyMap())
     val pendingCounts: StateFlow<Map<String, Int>> = _pendingCounts.asStateFlow()
 
     // Read-only: the changes token is advanced by SyncRepository alone, and only
     // once every type uploaded. Advancing it from here dropped pending changes.
     fun loadPendingCounts() {
+        // A running sync is reading the same changes; don't compete for quota.
+        if (syncRepository.isSyncing) return
         viewModelScope.launch {
             val settings = preferencesRepository.settings.first()
             if (settings.changesToken.isBlank()) {
@@ -175,7 +191,10 @@ class HomeViewModel @Inject constructor(
                 return@launch
             }
             try {
-                val result = healthConnectRepository.getChanges(settings.changesToken)
+                // Capped: each page is a quota-limited Health Connect call, and a
+                // stale token's full backlog would starve the sync of quota. Counts
+                // are then a lower bound for a large backlog.
+                val result = healthConnectRepository.getChanges(settings.changesToken, maxPages = PENDING_MAX_PAGES)
                 if (result.tokenExpired) {
                     _pendingCounts.value = emptyMap()
                     return@launch
@@ -187,9 +206,6 @@ class HomeViewModel @Inject constructor(
         }
     }
 
-    // Server record counts (null = not loaded yet)
-    private val _serverCounts = MutableStateFlow<Map<String, Int>?>(null)
-    val serverCounts: StateFlow<Map<String, Int>?> = _serverCounts.asStateFlow()
 
     fun resetServerCounts() {
         _serverCounts.value = null
@@ -210,20 +226,23 @@ class HomeViewModel @Inject constructor(
         }
     }
 
-    suspend fun refreshTable() {
-        _serverCounts.value = null
+    /**
+     * Reloads both count columns. [showLoading] (pull-to-refresh) clears the table to
+     * a spinner first; the periodic background refresh passes false so the table
+     * updates in place and keeps its last counts if the fetch fails.
+     */
+    suspend fun refreshTable(showLoading: Boolean = true) {
+        if (showLoading) _serverCounts.value = null
         loadPendingCounts()
         // Fetch server counts synchronously so we wait for the result
-        try {
+        val counts = try {
             val response = apiService.getCounts()
-            _serverCounts.value = if (response.isSuccessful && response.body() != null) {
-                response.body()!!
-            } else {
-                emptyMap()
-            }
+            if (response.isSuccessful) response.body() else null
         } catch (_: Exception) {
-            _serverCounts.value = emptyMap()
+            null
         }
+        _serverCounts.value = counts
+            ?: if (showLoading) emptyMap() else (_serverCounts.value ?: emptyMap())
     }
 
     fun checkPermissions() {
@@ -236,16 +255,12 @@ class HomeViewModel @Inject constructor(
         checkPermissions()
     }
 
-    fun syncNow() = launchSync { syncRepository.sync() }
+    // The sync runs in SyncRepository's own scope, so it outlives this ViewModel
+    // and is a no-op if a (e.g. worker) sync is already running.
+    fun syncNow() = syncRepository.startSync()
 
-    fun syncRange(startDate: LocalDate, endDate: LocalDate) = launchSync {
-        syncRepository.sync(startDate, endDate)
-    }
-
-    private fun launchSync(block: suspend () -> Unit) {
-        val job = viewModelScope.launch { block() }
-        syncRepository.setSyncJob(job)
-    }
+    fun syncRange(startDate: LocalDate, endDate: LocalDate) =
+        syncRepository.startSync(startDate, endDate)
 
     fun cancelSync() {
         syncRepository.cancel()

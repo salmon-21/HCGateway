@@ -2,6 +2,7 @@ package dev.shuchir.hcgateway.data.remote
 
 import retrofit2.Response
 import retrofit2.http.Body
+import retrofit2.http.DELETE
 import retrofit2.http.GET
 import retrofit2.http.HTTP
 import retrofit2.http.POST
@@ -30,6 +31,10 @@ interface ApiService {
 
     @POST("api/v2/refresh")
     suspend fun refresh(@Body request: RefreshRequest): Response<RefreshResponse>
+
+    /** Clears the server-side token and refresh token (bearer auth). */
+    @DELETE("api/v2/revoke")
+    suspend fun revoke(): Response<Unit>
 
     @POST("api/v2/sync/{recordType}")
     suspend fun syncRecords(

@@ -9,13 +9,20 @@ import dev.shuchir.hcgateway.domain.model.RECORD_TYPES
 import dev.shuchir.hcgateway.domain.model.SyncState
 import dev.shuchir.hcgateway.domain.model.TypeSyncResult
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Job
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -45,34 +52,94 @@ class SyncRepository @Inject constructor(
     private val _syncState = MutableStateFlow<SyncState>(SyncState.Idle)
     val syncState: StateFlow<SyncState> = _syncState.asStateFlow()
 
-    private var syncJob: Job? = null
-    private var currentTypeResults = mutableListOf<TypeSyncResult>()
+    // The repository owns every sync, whoever starts it (UI or SyncWorker): an
+    // application-lifetime scope means a UI sync survives the Activity, and one
+    // job slot means cancel() stops whichever sync is running and a second
+    // caller joins it instead of starting a concurrent one.
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    // Guards syncJob, cancelled and every _syncState write made by a run, so a
+    // late progress/Done write can't land after cancel() set Cancelled.
+    private val lock = Any()
+    @Volatile private var syncJob: Deferred<Boolean>? = null
+    @Volatile private var currentTypeResults = mutableListOf<TypeSyncResult>()
     @Volatile private var currentRecordCount = 0
 
     val isSyncing: Boolean get() = syncJob?.isActive == true
 
-    /** Returns true if the sync succeeded (or was skipped); false if it failed and is worth retrying. */
-    suspend fun sync(customStartDate: LocalDate? = null, customEndDate: LocalDate? = null): Boolean {
-        if (isSyncing) return true
-        return performSync(customStartDate, customEndDate)
+    /** UI entry point: starts a sync in the repository's scope, or does nothing if one is running. */
+    fun startSync(customStartDate: LocalDate? = null, customEndDate: LocalDate? = null) {
+        startOrJoin(customStartDate, customEndDate)
+    }
+
+    /**
+     * Worker entry point: starts a regular sync, or joins the one already running,
+     * and waits for it. Returns true if it succeeded, was skipped, or was cancelled
+     * via [cancel] (a finished run, not a failure); false if it hit a failure worth
+     * retrying. If the *caller* is cancelled (WorkManager stopping the worker), the
+     * sync is cancelled too and the CancellationException propagates.
+     */
+    suspend fun syncAndAwait(): Boolean {
+        val job = startOrJoin(null, null)
+        return try {
+            job.await()
+        } catch (e: CancellationException) {
+            if (currentCoroutineContext().isActive) {
+                Timber.i("Sync was cancelled; treating as finished")
+                true
+            } else {
+                cancel()
+                throw e
+            }
+        }
+    }
+
+    // Check-and-set under the lock so two callers can't both start a sync.
+    private fun startOrJoin(customStartDate: LocalDate?, customEndDate: LocalDate?): Deferred<Boolean> {
+        synchronized(lock) {
+            syncJob?.takeIf { it.isActive }?.let { return it }
+            cancelled = false
+            val job = scope.async(start = CoroutineStart.LAZY) {
+                performSync(customStartDate, customEndDate)
+            }
+            syncJob = job
+            job.start()
+            return job
+        }
     }
 
     @Volatile
     private var cancelled = false
 
     fun cancel() {
-        cancelled = true
-        syncJob?.cancel()
-        syncJob = null
-        _syncState.value = SyncState.Cancelled(currentRecordCount, currentTypeResults.toList())
+        val job = synchronized(lock) {
+            cancelled = true
+            // typeResults is appended to under its own monitor from IO threads.
+            val results = currentTypeResults.let { synchronized(it) { it.toList() } }
+            _syncState.value = SyncState.Cancelled(currentRecordCount, results)
+            syncJob
+        }
+        job?.cancel()
     }
 
-    fun setSyncJob(job: Job) {
-        syncJob = job
+    /** Cancels any running sync and waits until it has fully stopped (no more writes). */
+    suspend fun cancelAndJoin() {
+        val job = syncJob ?: return
+        if (!job.isActive) return
+        cancel()
+        job.join()
     }
 
-    private fun updateSyncState(state: SyncState) {
-        if (!cancelled) _syncState.value = state
+    // Progress updates: dropped once cancelled, including from an old run still
+    // unwinding after a new one reset the flag (its coroutine is no longer active).
+    private suspend fun updateSyncState(state: SyncState) {
+        val active = currentCoroutineContext().isActive
+        synchronized(lock) { if (active && !cancelled) _syncState.value = state }
+    }
+
+    // Terminal states (Done/Error) are dropped if cancel() already won.
+    private fun setFinalState(state: SyncState) {
+        synchronized(lock) { if (!cancelled) _syncState.value = state }
     }
 
     // Retrofit returns a non-2xx Response without throwing, so an HTTP error would
@@ -92,12 +159,25 @@ class SyncRepository @Inject constructor(
     // Connectivity drops and server-side (5xx) errors are transient and retriable —
     // log at warn so they don't pollute Sentry. Client errors (4xx) are real bugs.
     private fun Throwable.isTransientFailure(): Boolean =
-        this is IOException || (this is HttpException && code() >= 500)
+        this is IOException || (this is HttpException && code() >= 500) || isQuotaExceeded()
+
+    // Health Connect rate-limits API calls per app; the quota refills over time, so
+    // hitting it is transient — stop, keep the progress made, and retry later.
+    private fun Throwable.isQuotaExceeded(): Boolean =
+        generateSequence(this) { it.cause }.any { it.message?.contains("quota exceeded", ignoreCase = true) == true }
 
     // Records a per-type sync failure: warn for transient causes, error otherwise.
-    private fun logTypeFailure(typeName: String, e: Throwable, failedTypes: MutableList<String>) {
+    // A transient failure also sets [transientFailure], so performSync reports the
+    // run as retryable instead of a success.
+    private fun logTypeFailure(
+        typeName: String,
+        e: Throwable,
+        failedTypes: MutableList<String>,
+        transientFailure: AtomicBoolean,
+    ) {
         if (e.isTransientFailure()) {
             Timber.w(e, "$typeName failed (transient)")
+            transientFailure.set(true)
         } else {
             Timber.e(e, "$typeName failed")
         }
@@ -105,20 +185,19 @@ class SyncRepository @Inject constructor(
     }
 
     private suspend fun performSync(customStartDate: LocalDate?, customEndDate: LocalDate?): Boolean {
-        cancelled = false
-
         val granted = healthConnectRepository.grantedPermissions()
         if (!healthConnectRepository.hasAllPermissions(granted)) {
             Timber.i("Sync skipped: Health Connect permissions not granted")
-            _syncState.value = SyncState.Idle
+            setFinalState(SyncState.Idle)
             return true
         }
 
-        _syncState.value = SyncState.Syncing("", 0, RECORD_TYPES.size)
         currentTypeResults = mutableListOf()
         currentRecordCount = 0
+        updateSyncState(SyncState.Syncing("", 0, RECORD_TYPES.size))
         val typeResults = currentTypeResults
         val failedTypes = mutableListOf<String>()
+        val transientFailure = AtomicBoolean(false)
         var totalRecords = 0
         val syncStartTime = System.currentTimeMillis()
 
@@ -127,26 +206,30 @@ class SyncRepository @Inject constructor(
 
             if (customStartDate != null) {
                 Timber.i("Force sync: $customStartDate → ${customEndDate ?: LocalDate.now()}")
-                val startTime = customStartDate.atStartOfDay(ZoneId.of("UTC")).toInstant()
+                // Local day boundaries: the picked dates are the user's calendar days
+                // (in UTC, JST lost the first 9 hours of the start day).
+                val zone = ZoneId.systemDefault()
+                val startTime = customStartDate.atStartOfDay(zone).toInstant()
                 val endTime = (customEndDate ?: LocalDate.now()).plusDays(1)
-                    .atStartOfDay(ZoneId.of("UTC")).toInstant()
+                    .atStartOfDay(zone).toInstant()
                 // A custom range says nothing about changes outside it, so the
                 // changes token is left alone: the next delta sync still picks up
                 // whatever was pending.
                 totalRecords = fullSync(
-                    startTime, endTime, typeResults, failedTypes, granted, refreshToken = false,
+                    startTime, endTime, typeResults, failedTypes, transientFailure, granted,
+                    refreshToken = false,
                 )
             } else if (settings.fullSyncMode) {
                 Timber.i("Full sync (${DEFAULT_LOOKBACK_DAYS}d lookback)")
                 val startTime = Instant.now().minus(java.time.Duration.ofDays(DEFAULT_LOOKBACK_DAYS))
-                totalRecords = fullSync(startTime, Instant.now(), typeResults, failedTypes, granted)
+                totalRecords = fullSync(startTime, Instant.now(), typeResults, failedTypes, transientFailure, granted)
             } else if (settings.changesToken.isNotBlank()) {
                 Timber.i("Delta sync")
-                totalRecords = deltaSync(settings.changesToken, typeResults, failedTypes, granted)
+                totalRecords = deltaSync(settings.changesToken, typeResults, failedTypes, transientFailure, granted)
             } else {
                 Timber.i("Initial full sync (no changes token)")
                 val startTime = Instant.now().minus(java.time.Duration.ofDays(DEFAULT_LOOKBACK_DAYS))
-                totalRecords = fullSync(startTime, Instant.now(), typeResults, failedTypes, granted)
+                totalRecords = fullSync(startTime, Instant.now(), typeResults, failedTypes, transientFailure, granted)
             }
 
             // Ensure minimum display time for progress animation
@@ -155,16 +238,36 @@ class SyncRepository @Inject constructor(
                 kotlinx.coroutines.delay(MIN_SYNC_DISPLAY_MS - elapsed)
             }
 
-            preferencesRepository.updateLastSync(System.currentTimeMillis())
+            // A transient failure (server down, network drop, 5xx) means data is
+            // still pending: leave lastSync alone and return false so the worker
+            // retries with backoff. 4xx-only failures are permanent for that type,
+            // so they count as a finished run — otherwise one bad type would make
+            // the worker retry forever.
+            val retryable = transientFailure.get()
+            if (!retryable) {
+                preferencesRepository.updateLastSync(System.currentTimeMillis())
+            }
             if (typeResults.isNotEmpty()) {
                 preferencesRepository.updateLastSyncResults(gson.toJson(typeResults))
             }
             val totalElapsed = System.currentTimeMillis() - syncStartTime
-            Timber.i("Sync done: $totalRecords records in ${totalElapsed}ms, ${failedTypes.size} failed")
-            _syncState.value = SyncState.Done(totalRecords, typeResults, failedTypes)
-            return true
+            Timber.i(
+                "Sync done: $totalRecords records in ${totalElapsed}ms, ${failedTypes.size} failed" +
+                    if (retryable) " (transient, will retry)" else ""
+            )
+            // Still Done (not Error) so the UI lists exactly which types failed.
+            setFinalState(SyncState.Done(totalRecords, typeResults, failedTypes))
+            return !retryable
         } catch (e: CancellationException) {
             Timber.i("Sync cancelled")
+            // cancel() normally set Cancelled already; this covers any other path
+            // so the state can never stay stuck on Syncing.
+            synchronized(lock) {
+                if (_syncState.value is SyncState.Syncing) {
+                    val results = synchronized(typeResults) { typeResults.toList() }
+                    _syncState.value = SyncState.Cancelled(currentRecordCount, results)
+                }
+            }
             if (typeResults.isNotEmpty()) {
                 preferencesRepository.updateLastSyncResults(gson.toJson(typeResults))
             }
@@ -177,7 +280,7 @@ class SyncRepository @Inject constructor(
             } else {
                 Timber.e(e, "Sync error")
             }
-            _syncState.value = SyncState.Error(e.message ?: "Sync failed")
+            setFinalState(SyncState.Error(e.message ?: "Sync failed"))
             return false
         }
     }
@@ -186,7 +289,8 @@ class SyncRepository @Inject constructor(
         startTime: Instant,
         endTime: Instant,
         typeResults: MutableList<TypeSyncResult>,
-        failedTypes: MutableList<String> = mutableListOf(),
+        failedTypes: MutableList<String>,
+        transientFailure: AtomicBoolean,
         granted: Set<String>,
         refreshToken: Boolean = true,
     ): Int {
@@ -278,7 +382,7 @@ class SyncRepository @Inject constructor(
                         if (e.isUnsupportedType()) {
                             Timber.i("${type.name}: skipped (unsupported)")
                         } else {
-                            logTypeFailure(type.name, e, failedTypes)
+                            logTypeFailure(type.name, e, failedTypes, transientFailure)
                         }
                     }
                     val done = completed.incrementAndGet()
@@ -307,66 +411,80 @@ class SyncRepository @Inject constructor(
     private suspend fun deltaSync(
         changesToken: String,
         typeResults: MutableList<TypeSyncResult>,
-        failedTypes: MutableList<String> = mutableListOf(),
+        failedTypes: MutableList<String>,
+        transientFailure: AtomicBoolean,
         granted: Set<String>,
     ): Int {
-        var totalRecords = 0
+        val totalRecordsAtomic = AtomicInteger(0)
+        // Per-type totals across pages, folded into typeResults at the end.
+        val perType = mutableMapOf<String, Int>()
+        var pages = 0
 
-        val result = healthConnectRepository.getChanges(changesToken)
+        // Unknown total until the last page, so progress reports records only.
+        updateSyncState(SyncState.Syncing("", 0, 0))
 
-        if (result.tokenExpired) {
+        // Page by page: upload each page, then save the token that resumes after it.
+        // Reading the whole backlog first meant a weeks-old token exhausted the
+        // Health Connect API quota before anything was uploaded or saved, so every
+        // run restarted from the same token and never finished.
+        val expired = try {
+            !healthConnectRepository.getChangesPaged(changesToken) { upserts, nextToken, _ ->
+                coroutineScope {
+                    upserts.map { (typeName, records) ->
+                        async {
+                            if (records.isEmpty()) return@async
+                            try {
+                                val json = healthConnectRepository.recordsToJson(records)
+                                apiService.syncRecords(typeName, SyncRequest(json)).orThrow()
+                                currentRecordCount = totalRecordsAtomic.addAndGet(records.size)
+                                synchronized(perType) { perType.merge(typeName, records.size, Int::plus) }
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                if (e.isUnsupportedType()) {
+                                    Timber.i("$typeName: skipped (unsupported)")
+                                } else {
+                                    logTypeFailure(typeName, e, failedTypes, transientFailure)
+                                }
+                            }
+                            updateSyncState(SyncState.Syncing(typeName, 0, 0, totalRecordsAtomic.get()))
+                        }
+                    }.awaitAll()
+                }
+                // Only advance the token when every type on the page succeeded —
+                // a failed page must be re-read next time, not silently dropped.
+                if (failedTypes.isNotEmpty()) {
+                    Timber.w("Stopping delta sync: ${failedTypes.size} types failed (${failedTypes.joinToString()})")
+                    false
+                } else {
+                    if (nextToken.isNotBlank()) preferencesRepository.updateChangesToken(nextToken)
+                    pages++
+                    true
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (!e.isQuotaExceeded()) throw e
+            // Pages uploaded so far are saved; the next run resumes from there.
+            Timber.w("Health Connect API quota exceeded after $pages pages; will resume")
+            transientFailure.set(true)
+            synchronized(failedTypes) { failedTypes.add("Health Connect quota") }
+            false
+        } finally {
+            synchronized(typeResults) {
+                perType.forEach { (type, count) -> typeResults.add(TypeSyncResult(type, count)) }
+            }
+        }
+
+        if (expired) {
             preferencesRepository.updateChangesToken("")
             val startTime = Instant.now().minus(java.time.Duration.ofDays(DEFAULT_LOOKBACK_DAYS))
-            return fullSync(startTime, Instant.now(), typeResults, failedTypes, granted)
+            return fullSync(startTime, Instant.now(), typeResults, failedTypes, transientFailure, granted)
         }
 
-        val completed = AtomicInteger(0)
-        val totalRecordsAtomic = AtomicInteger(0)
-        val totalTypes = result.upsertedRecords.size
-
-        updateSyncState(SyncState.Syncing("", 0, totalTypes))
-
-        coroutineScope {
-            result.upsertedRecords.map { (typeName, records) ->
-                async {
-                    if (records.isNotEmpty()) {
-                        try {
-                            val json = healthConnectRepository.recordsToJson(records)
-                            apiService.syncRecords(typeName, SyncRequest(json)).orThrow()
-                            totalRecordsAtomic.addAndGet(records.size)
-                            currentRecordCount = totalRecordsAtomic.get()
-                            synchronized(typeResults) {
-                                typeResults.add(TypeSyncResult(typeName, records.size))
-                            }
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: Exception) {
-                            if (e.isUnsupportedType()) {
-                                Timber.i("$typeName: skipped (unsupported)")
-                            } else {
-                                logTypeFailure(typeName, e, failedTypes)
-                            }
-                        }
-                    }
-                    val done = completed.incrementAndGet()
-                    updateSyncState(SyncState.Syncing(
-                        typeName, done, totalTypes, totalRecordsAtomic.get(),
-                    ))
-                }
-            }.awaitAll()
-        }
-
-        totalRecords = totalRecordsAtomic.get()
-
-        // Only advance the token when every supported type succeeded — partial
-        // failures must be retried on the next delta sync, not silently dropped.
-        if (result.nextToken.isNotBlank() && failedTypes.isEmpty()) {
-            preferencesRepository.updateChangesToken(result.nextToken)
-        } else if (failedTypes.isNotEmpty()) {
-            Timber.w("Skipping changes token update: ${failedTypes.size} types failed (${failedTypes.joinToString()})")
-        }
-
-        return totalRecords
+        Timber.i("Delta sync: $pages pages, ${totalRecordsAtomic.get()} records")
+        return totalRecordsAtomic.get()
     }
 
     suspend fun deleteRecords(recordType: String, uuids: List<String>) {

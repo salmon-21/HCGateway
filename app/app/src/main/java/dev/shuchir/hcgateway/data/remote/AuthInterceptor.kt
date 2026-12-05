@@ -30,6 +30,8 @@ class AuthInterceptor @Inject constructor(
             return chain.proceed(request)
         }
 
+        // Normally a no-op: DynamicBaseUrlInterceptor already waited.
+        settingsCache.awaitLoaded()
         val token = settingsCache.token
 
         val authenticatedRequest = request.newBuilder()
@@ -58,7 +60,7 @@ class AuthInterceptor @Inject constructor(
     private fun refreshLocked(staleToken: String): String? {
         lastRefresh?.let { (replaced, replacement) -> if (replaced == staleToken) return replacement }
 
-        // Refreshed elsewhere (e.g. HomeViewModel) since this request went out.
+        // Refreshed elsewhere (another request's 403) since this request went out.
         settingsCache.token.let { if (it != staleToken && it.isNotBlank()) return it }
 
         // A rejected refresh token is discarded from storage, so blank covers it.
