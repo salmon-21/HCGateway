@@ -36,6 +36,8 @@ import java.time.LocalDate
 import java.time.ZoneId
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
 
 @Singleton
 class SyncRepository @Inject constructor(
@@ -64,6 +66,14 @@ class SyncRepository @Inject constructor(
     @Volatile private var syncJob: Deferred<Boolean>? = null
     @Volatile private var currentTypeResults = mutableListOf<TypeSyncResult>()
     @Volatile private var currentRecordCount = 0
+
+    // Identifies a run in its coroutine context (inherited by every child), so a run
+    // that was abandoned after a timeout but is still unwinding can't write state
+    // over the run that replaced it. Guarded by lock.
+    private class RunId(val id: Int) : AbstractCoroutineContextElement(Key) {
+        companion object Key : CoroutineContext.Key<RunId>
+    }
+    private var currentRunId = 0
 
     val isSyncing: Boolean get() = syncJob?.isActive == true
 
@@ -99,7 +109,8 @@ class SyncRepository @Inject constructor(
         synchronized(lock) {
             syncJob?.takeIf { it.isActive }?.let { return it }
             cancelled = false
-            val job = scope.async(start = CoroutineStart.LAZY) {
+            currentRunId++
+            val job = scope.async(RunId(currentRunId), start = CoroutineStart.LAZY) {
                 performSync(customStartDate, customEndDate)
             }
             syncJob = job
@@ -122,6 +133,23 @@ class SyncRepository @Inject constructor(
         job?.cancel()
     }
 
+    /**
+     * Called when the worker's timeout fired: cancels the run, reports Error instead
+     * of leaving Syncing/Cancelled behind, and frees the job slot even if the run is
+     * stuck in a call that ignores cancellation — otherwise every later sync would
+     * join the stuck one and never start.
+     */
+    fun abandonTimedOut(message: String) {
+        val job = synchronized(lock) {
+            cancelled = true
+            currentRunId++ // orphan the run: any late write it makes is dropped
+            _syncState.value = SyncState.Error(message)
+            syncJob.also { syncJob = null }
+        } ?: return
+        job.cancel()
+        if (!job.isCompleted) Timber.w("Abandoned a sync that has not stopped yet")
+    }
+
     /** Cancels any running sync and waits until it has fully stopped (no more writes). */
     suspend fun cancelAndJoin() {
         val job = syncJob ?: return
@@ -133,13 +161,16 @@ class SyncRepository @Inject constructor(
     // Progress updates: dropped once cancelled, including from an old run still
     // unwinding after a new one reset the flag (its coroutine is no longer active).
     private suspend fun updateSyncState(state: SyncState) {
-        val active = currentCoroutineContext().isActive
-        synchronized(lock) { if (active && !cancelled) _syncState.value = state }
+        val context = currentCoroutineContext()
+        synchronized(lock) {
+            if (context.isActive && !cancelled && context[RunId]?.id == currentRunId) _syncState.value = state
+        }
     }
 
     // Terminal states (Done/Error) are dropped if cancel() already won.
-    private fun setFinalState(state: SyncState) {
-        synchronized(lock) { if (!cancelled) _syncState.value = state }
+    private suspend fun setFinalState(state: SyncState) {
+        val owner = currentCoroutineContext()[RunId]?.id
+        synchronized(lock) { if (!cancelled && owner == currentRunId) _syncState.value = state }
     }
 
     // Retrofit returns a non-2xx Response without throwing, so an HTTP error would
@@ -262,8 +293,9 @@ class SyncRepository @Inject constructor(
             Timber.i("Sync cancelled")
             // cancel() normally set Cancelled already; this covers any other path
             // so the state can never stay stuck on Syncing.
+            val owner = currentCoroutineContext()[RunId]?.id
             synchronized(lock) {
-                if (_syncState.value is SyncState.Syncing) {
+                if (owner == currentRunId && _syncState.value is SyncState.Syncing) {
                     val results = synchronized(typeResults) { typeResults.toList() }
                     _syncState.value = SyncState.Cancelled(currentRecordCount, results)
                 }
@@ -327,9 +359,12 @@ class SyncRepository @Inject constructor(
                         var readerError: Exception? = null
 
                         // Producer: read pages from Health Connect
+                        // Start/end logs per type and side: the 12-10 hang left no
+                        // trace of where it stopped, so the next one must.
                         val reader = launch {
+                            Timber.d("${type.name}: read start")
                             try {
-                                healthConnectRepository.readRecordsPaged(
+                                val read = healthConnectRepository.readRecordsPaged(
                                     type.recordClass, startTime, endTime,
                                 ) { page ->
                                     coroutineContext.ensureActive()
@@ -337,9 +372,12 @@ class SyncRepository @Inject constructor(
                                     typeTotal += page.size
                                     channel.send(json to page.size)
                                 }
+                                Timber.d("${type.name}: read end ($read records)")
                             } catch (e: CancellationException) {
+                                Timber.d("${type.name}: read cancelled")
                                 throw e
                             } catch (e: Exception) {
+                                Timber.d("${type.name}: read failed: ${e.javaClass.simpleName}")
                                 readerError = e
                             } finally {
                                 channel.close()
@@ -347,17 +385,23 @@ class SyncRepository @Inject constructor(
                         }
 
                         // Consumer: upload pages to API server
+                        Timber.d("${type.name}: upload start")
+                        var uploadedPages = 0
                         try {
                             for ((json, pageSize) in channel) {
                                 coroutineContext.ensureActive()
+                                Timber.d("${type.name}: uploading page ${uploadedPages + 1} ($pageSize records)")
                                 apiService.syncRecords(type.name, SyncRequest(json)).orThrow()
+                                uploadedPages++
                                 val synced = totalRecordsAtomic.addAndGet(pageSize)
                                 currentRecordCount = synced
                                 updateSyncState(SyncState.Syncing(
                                     type.name, completed.get(), RECORD_TYPES.size, synced,
                                 ))
                             }
+                            Timber.d("${type.name}: upload end ($uploadedPages pages)")
                         } catch (e: Exception) {
+                            Timber.d("${type.name}: upload stopped after $uploadedPages pages: ${e.javaClass.simpleName}")
                             // A failed upload stops consuming, so the reader would block
                             // forever on send() once the channel fills — and this async
                             // (hence awaitAll) waits on its child. Stop it explicitly.
@@ -429,13 +473,16 @@ class SyncRepository @Inject constructor(
         // run restarted from the same token and never finished.
         val expired = try {
             !healthConnectRepository.getChangesPaged(changesToken) { upserts, nextToken, _ ->
+                Timber.d("Delta page ${pages + 1} read: ${upserts.entries.joinToString { "${it.key}=${it.value.size}" }}")
                 coroutineScope {
                     upserts.map { (typeName, records) ->
                         async {
                             if (records.isEmpty()) return@async
                             try {
                                 val json = healthConnectRepository.recordsToJson(records)
+                                Timber.d("$typeName: upload start (${records.size} records)")
                                 apiService.syncRecords(typeName, SyncRequest(json)).orThrow()
+                                Timber.d("$typeName: upload end")
                                 currentRecordCount = totalRecordsAtomic.addAndGet(records.size)
                                 synchronized(perType) { perType.merge(typeName, records.size, Int::plus) }
                             } catch (e: CancellationException) {
@@ -459,6 +506,7 @@ class SyncRepository @Inject constructor(
                 } else {
                     if (nextToken.isNotBlank()) preferencesRepository.updateChangesToken(nextToken)
                     pages++
+                    Timber.d("Delta page $pages done, token saved")
                     true
                 }
             }

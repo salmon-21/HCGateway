@@ -62,6 +62,11 @@ object AppModule {
         .connectTimeout(30, TimeUnit.SECONDS)
         .readTimeout(120, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
+        // The per-operation timeouts above reset on every byte, so a trickling
+        // response or a refresh stuck behind AuthInterceptor's lock could run
+        // forever. This bounds the whole call (incl. the 403 retry) — well under
+        // SyncWorker's 10-minute sync timeout.
+        .callTimeout(5, TimeUnit.MINUTES)
         .build()
 
     @Provides

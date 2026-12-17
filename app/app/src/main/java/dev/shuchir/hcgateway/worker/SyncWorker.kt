@@ -15,6 +15,8 @@ import dagger.assisted.AssistedInject
 import dev.shuchir.hcgateway.R
 import dev.shuchir.hcgateway.data.repository.SyncRepository
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.flow.first
 import timber.log.Timber
 
@@ -49,7 +51,10 @@ class SyncWorker @AssistedInject constructor(
         return try {
             // Joins a sync the UI already started instead of running a second one.
             // A user cancel (notification/UI) comes back as true: a finished run.
-            if (syncRepository.syncAndAwait()) {
+            // Bounded: once setForeground() is in, WorkManager ignores stopWork, so a
+            // sync stuck forever kept doWork() from returning and blocked every later
+            // run for 8 days (2026-12-10 → 12-17).
+            if (withTimeout(SYNC_TIMEOUT_MS) { syncRepository.syncAndAwait() }) {
                 Timber.i("Sync completed")
                 Result.success()
             } else {
@@ -57,6 +62,13 @@ class SyncWorker @AssistedInject constructor(
                 // ask WorkManager to retry with backoff.
                 Result.retry()
             }
+        } catch (e: TimeoutCancellationException) {
+            // Must precede the CancellationException catch (it's a subclass). The sync
+            // may be stuck in a call that ignores cancellation, so free its job slot
+            // too — otherwise the next run would just join it and time out again.
+            Timber.e(e, "Sync timed out after ${SYNC_TIMEOUT_MS / 1000}s")
+            syncRepository.abandonTimedOut("Sync timed out")
+            Result.retry()
         } catch (e: CancellationException) {
             // WorkManager stopped this worker; syncAndAwait() has cancelled the sync.
             // Rethrow so the cancellation propagates instead of being reported as a crash.
@@ -71,6 +83,8 @@ class SyncWorker @AssistedInject constructor(
     companion object {
         const val CHANNEL_ID = "hcgateway_sync"
         const val NOTIFICATION_ID = 1
+        // A healthy delta sync of a week's backlog (145 pages / 50k records) takes ~30s.
+        private const val SYNC_TIMEOUT_MS = 10 * 60_000L
     }
 
     private fun createProgressInfo(text: String): ForegroundInfo {
